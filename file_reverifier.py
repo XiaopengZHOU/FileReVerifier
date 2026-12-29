@@ -5,6 +5,16 @@ class InputFileStyle(Enum):
     Default = 0
     Legacy = 1
 
+# Exit codes 1 to 3 are used for command line errors.
+EXIT_VERIFICATION_FAILED = 4
+EXIT_UNSUPPORTED_FILE = 5
+EXIT_OUTPUT_FILE_ERROR = 6
+
+OUTPUT_FILE_NAME = "/tmp/file_reverifier.txt"
+
+class UnsupportedFileError(Exception):
+    pass
+
 def main():
     from sys import argv
     ret, input_file_name, input_file_style, work_directory = \
@@ -15,8 +25,38 @@ def main():
     #print("InputFile: \"%s\"" % input_file_name)
     #print("WorkDirectory: \"%s\"" % work_directory)
 
-    reverify_file(input_file_name = input_file_name,
-        input_file_style = input_file_style, work_directory = work_directory)
+    from sys import stderr
+
+    # The output file is removed below: it must not be the input file.
+    from os.path import exists, samefile
+    if exists(OUTPUT_FILE_NAME) and samefile(input_file_name,
+            OUTPUT_FILE_NAME):
+        print("Error: the input file \"%s\" is also the output file. Please "
+            "move it elsewhere first." % input_file_name, file=stderr)
+        exit(2)
+
+    # Remove the output file of a previous run, so that it can't be mistaken
+    # for the result of this one.
+    from os import remove
+    try:
+        remove(OUTPUT_FILE_NAME)
+    except FileNotFoundError:
+        pass
+    except OSError as msg:
+        print("Error: unable to remove the previous output file: %s" % msg,
+            file=stderr)
+        exit(EXIT_OUTPUT_FILE_ERROR)
+
+    try:
+        success = reverify_file(input_file_name = input_file_name,
+            input_file_style = input_file_style,
+            work_directory = work_directory)
+    except UnsupportedFileError as msg:
+        print("Error: %s. Verification aborted." % msg, file=stderr)
+        exit(EXIT_UNSUPPORTED_FILE)
+
+    if not success:
+        exit(EXIT_VERIFICATION_FAILED)
 
 def parse_command_line_options(arg_vector):
     input_file_name = None
@@ -102,7 +142,7 @@ def reverify_file(input_file_name, input_file_style, work_directory):
                         "idx INTEGER PRIMARY KEY AUTOINCREMENT,"
                         "filename TEXT NOT NULL, "
                         "fullpath TEXT DEFAULT \"\", "
-                        "checksum TEXT NOT NULL, "
+                        "checksum TEXT NOT NULL COLLATE NOCASE, "
                         "checked INTEGER DEFAULT 0, "
                         "updated INTEGER DEFAULT 0, "
                         "added INTEGER DEFAULT 0"
@@ -119,6 +159,8 @@ def reverify_file(input_file_name, input_file_style, work_directory):
         #count = 0
         for line in lines:
             line = line.strip()
+            if not line:
+                continue
             separator_pos = line.rfind(" ")
             target_file_name = line[:separator_pos].strip()
             target_file_checksum = line[separator_pos + 1:].strip()
@@ -126,14 +168,8 @@ def reverify_file(input_file_name, input_file_style, work_directory):
             #    target_file_checksum))
             #count += 1
 
-            statement = (
-                    "INSERT INTO temp (filename, checksum) VALUES "
-                            "(\"" + target_file_name + "\", "
-                            "\"" + target_file_checksum + "\""
-                        ");"
-                )
-            #print(statement)
-            cur.execute(statement)
+            cur.execute("INSERT INTO temp (filename, checksum) VALUES (?, ?);",
+                (target_file_name, target_file_checksum))
 
         cur.execute("SELECT count(*) FROM temp;")
         rows = cur.fetchall()
@@ -146,12 +182,14 @@ def reverify_file(input_file_name, input_file_style, work_directory):
         print("%s file(s) checked." % rows[0][0])
 
         create_new_file = False
+        success = True
 
         cur.execute("SELECT count(*) FROM temp WHERE checked=0;")
         rows = cur.fetchall()
         print("%s file(s) unchecked." % rows[0][0])
         if (0 != rows[0][0]):
             create_new_file = True
+            success = False
             cur.execute("SELECT filename, checksum FROM temp WHERE "
                 "checked=0;")
             rows = cur.fetchall()
@@ -176,15 +214,17 @@ def reverify_file(input_file_name, input_file_style, work_directory):
         print("%s file(s) added." % rows[0][0])
         if (0 != rows[0][0]):
             create_new_file = True
+            success = False
             cur.execute("SELECT fullpath, checksum FROM temp WHERE added=1;")
             rows = cur.fetchall()
             for row in rows:
                 print("FullPath=\"%s\" Checksum=%s" %
                     (row[0], row[1]))
 
-        if create_new_file:
+        # Never record a new reference when the verification has failed.
+        if create_new_file and success:
             print("new file")
-            with open('/tmp/file_reverifier.txt', 'w') as fh:
+            with open(OUTPUT_FILE_NAME, 'w') as fh:
                 cur.execute("SELECT filename, checksum FROM temp "
                     "WHERE checked=1;")
                 rows = cur.fetchall()
@@ -192,6 +232,8 @@ def reverify_file(input_file_name, input_file_style, work_directory):
                 for row in rows:
                     fh.write(row[0] + " " + row[1] + linesep)
                     #print("filename=\"%s\" checksum=%s" % (row[0], row[1]))
+
+        return success
 
     finally:
         if db:
@@ -214,65 +256,33 @@ def show_usage():
         "-w <work-dir>\n")
 
 def verify_file(target_file_name, fullpath, checksum, cur):
-    statement = (
-            "SELECT idx FROM temp WHERE "
-                "filename=\"" + target_file_name + "\" AND "
-                "checksum=\"" + checksum + "\" AND "
-                "checked=0;"
-        )
-    #print(statement)
-    cur.execute(statement)
+    cur.execute("SELECT idx FROM temp WHERE filename=? AND checksum=? AND "
+        "checked=0;", (target_file_name, checksum))
     rows = cur.fetchall()
     if rows:
         #print("idx=%s" % rows[0][0])
 
-        statement = (
-                "UPDATE temp "
-                    "SET checked=1, "
-                        "fullpath=\"" + fullpath + "\" "
-                    "WHERE idx=" + str(rows[0][0]) + ";"
-            )
-        #print(statement)
-        cur.execute(statement)
+        cur.execute("UPDATE temp SET checked=1, fullpath=? WHERE idx=?;",
+            (fullpath, rows[0][0]))
 
         print("\"%s\" ok" % target_file_name)
     else:
-        statement = (
-                "SELECT idx FROM temp WHERE "
-                    "checksum=\"" + checksum + "\" AND "
-                    "checked=0;"
-            )
-        #print(statement)
-        cur.execute(statement)
+        cur.execute("SELECT idx FROM temp WHERE checksum=? AND checked=0;",
+            (checksum,))
         rows = cur.fetchall()
 
         if rows:
             #print("idx=%s" % rows[0])
 
-            statement = (
-                    "UPDATE temp "
-                        "SET checked=1, updated=1, "
-                            "filename=\"" + target_file_name + "\", "
-                            "fullpath=\"" + fullpath + "\" "
-                        "WHERE idx=" + str(rows[0][0]) + ";"
-                )
-            #print(statement)
-            cur.execute(statement)
+            cur.execute("UPDATE temp SET checked=1, updated=1, filename=?, "
+                "fullpath=? WHERE idx=?;",
+                (target_file_name, fullpath, rows[0][0]))
 
             print("\"%s\" updated" % target_file_name)
         else:
-            statement = (
-                    "INSERT INTO temp (filename, fullpath, checksum, added, "
-                                "checked) VALUES ("
-                            "\"" + target_file_name + "\", "
-                            "\"" + fullpath + "\", "
-                            "\"" + checksum + "\", "
-                            "1, "
-                            "1"
-                        ");"
-                )
-            #print(statement)
-            cur.execute(statement)
+            cur.execute("INSERT INTO temp (filename, fullpath, checksum, "
+                "added, checked) VALUES (?, ?, ?, 1, 1);",
+                (target_file_name, fullpath, checksum))
 
             print("No match found: filename=\"%s\" checksum=%s" %
                 (target_file_name, checksum))
@@ -283,25 +293,30 @@ def verify_files(current_directory, cur):
     items = listdir(current_directory)
 
     for item in items:
-        if not item.startswith("."):
-            from os.path import join
-            fullpath = join(current_directory, item)
+        from os.path import join
+        fullpath = join(current_directory, item)
 
-             #print("FullPath: \"%s\"" % fullpath)
+        #print("FullPath: \"%s\"" % fullpath)
 
-            from os import stat
-            st_mode = stat(fullpath).st_mode
+        if item.startswith("."):
+            raise UnsupportedFileError("hidden file \"%s\"" % fullpath)
 
-            from stat import S_ISDIR, S_ISLNK, S_ISREG
-            if S_ISLNK(st_mode):
-                pass
-            elif S_ISDIR(st_mode):
-                verify_files(current_directory = fullpath, cur = cur)
-            elif S_ISREG(st_mode):
-                #print("%s 0x%s" % (item, sum_from_file_CRC32(fullpath)))
-                verify_file(target_file_name = item, fullpath = fullpath,
-                     checksum = "0x" + sum_from_file_CRC32(fullpath),
-                     cur = cur)
+        # lstat() does not follow symbolic links, unlike stat().
+        from os import lstat
+        st_mode = lstat(fullpath).st_mode
+
+        from stat import S_ISDIR, S_ISLNK, S_ISREG
+        if S_ISLNK(st_mode):
+            raise UnsupportedFileError("symbolic link \"%s\"" % fullpath)
+        elif S_ISDIR(st_mode):
+            verify_files(current_directory = fullpath, cur = cur)
+        elif S_ISREG(st_mode):
+            #print("%s 0x%s" % (item, sum_from_file_CRC32(fullpath)))
+            verify_file(target_file_name = item, fullpath = fullpath,
+                 checksum = "0x" + sum_from_file_CRC32(fullpath),
+                 cur = cur)
+        else:
+            raise UnsupportedFileError("special file \"%s\"" % fullpath)
 
 if __name__ == "__main__":
     main()
